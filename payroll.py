@@ -243,7 +243,8 @@ def ensure_payroll_schema(connection: sqlite3.Connection) -> None:
             attendance_id INTEGER PRIMARY KEY AUTOINCREMENT,
             empid TEXT NOT NULL,
             work_date TEXT NOT NULL,
-            status TEXT NOT NULL CHECK (status IN ('present', 'absent', 'leave')),
+            status TEXT NOT NULL CHECK (status IN ('present', 'absent', 'leave', 'holiday')),
+            hours REAL DEFAULT 0,
             leave_type TEXT,
             approval_status TEXT DEFAULT 'approved',
             manager_comment TEXT,
@@ -362,6 +363,45 @@ def ensure_payroll_schema(connection: sqlite3.Connection) -> None:
             connection.execute("ALTER TABLE attendance_daily ADD COLUMN manager_comment TEXT")
 
     # Check and add columns to existing payroll_lines if missing
+    if "attendance_daily" in tables:
+        att_cols = {row[1] for row in connection.execute("PRAGMA table_info(attendance_daily)")}
+        att_sql_row = connection.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='attendance_daily'").fetchone()
+        att_sql = att_sql_row[0] if att_sql_row else ""
+        if "'holiday'" not in att_sql:
+            connection.execute("""CREATE TABLE IF NOT EXISTS attendance_daily_migrated (
+                attendance_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                empid TEXT NOT NULL,
+                work_date TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('present', 'absent', 'leave', 'holiday')),
+                hours REAL DEFAULT 0,
+                leave_type TEXT,
+                approval_status TEXT DEFAULT 'approved',
+                manager_comment TEXT,
+                notes TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE (empid, work_date)
+            )""")
+            has_hours = "hours" in att_cols
+            hours_expr = "hours" if has_hours else "(CASE WHEN status='present' THEN 9 ELSE 0 END)"
+            has_lt = "leave_type" in att_cols
+            lt_expr = "leave_type" if has_lt else "NULL"
+            has_appr = "approval_status" in att_cols
+            appr_expr = "approval_status" if has_appr else "'approved'"
+            has_comm = "manager_comment" in att_cols
+            comm_expr = "manager_comment" if has_comm else "NULL"
+            has_notes = "notes" in att_cols
+            notes_expr = "notes" if has_notes else "NULL"
+
+            connection.execute(f"""INSERT OR IGNORE INTO attendance_daily_migrated 
+                (attendance_id, empid, work_date, status, hours, leave_type, approval_status, manager_comment, notes, created_at, updated_at)
+                SELECT attendance_id, empid, work_date, status, {hours_expr}, {lt_expr}, {appr_expr}, {comm_expr}, {notes_expr}, created_at, updated_at
+                FROM attendance_daily""")
+            connection.execute("DROP TABLE attendance_daily")
+            connection.execute("ALTER TABLE attendance_daily_migrated RENAME TO attendance_daily")
+        elif "hours" not in att_cols:
+            connection.execute("ALTER TABLE attendance_daily ADD COLUMN hours REAL DEFAULT 0")
+
     if "payroll_lines" in tables:
         pl_cols = {row[1] for row in connection.execute("PRAGMA table_info(payroll_lines)")}
         if "lop_days" not in pl_cols:

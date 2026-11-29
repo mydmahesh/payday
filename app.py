@@ -16,6 +16,7 @@ from payroll import (
     ensure_payroll_schema,
     format_empid,
     get_or_init_leave_balances,
+    get_pay_term_setting,
     get_total_available_leaves,
     grade_to_pay_group,
     is_attendance_required,
@@ -1635,9 +1636,9 @@ def payroll_attendance():
             clauses.append('a.empid = ?')
             params.append(str(empid))
         if status_filter:
-            if status_filter not in {'present', 'absent', 'leave'}:
+            if status_filter not in {'present', 'absent', 'leave', 'holiday'}:
                 conn.close()
-                return jsonify({"status": "error", "message": "Status must be present, absent, or leave"}), 400
+                return jsonify({"status": "error", "message": "Status must be present, absent, leave, or holiday"}), 400
             clauses.append('a.status = ?')
             params.append(status_filter)
         query = '''SELECT a.*, e.first_name, e.last_name FROM attendance_daily a
@@ -1658,9 +1659,9 @@ def payroll_attendance():
         conn.close()
         return jsonify({"status": "error", "message": str(exc) or "Employee ID is required"}), 400
     status = (data.get('status') or '').strip().lower()
-    if status not in {'present', 'absent', 'leave'}:
+    if status not in {'present', 'absent', 'leave', 'holiday'}:
         conn.close()
-        return jsonify({"status": "error", "message": "Status must be present, absent, or leave"}), 400
+        return jsonify({"status": "error", "message": "Status must be present, absent, leave, or holiday"}), 400
     employee = resolve_employee(conn, empid_raw)
     if employee is None:
         conn.close()
@@ -1676,12 +1677,18 @@ def payroll_attendance():
     if active_structure is None:
         conn.close()
         return jsonify({"status": "error", "message": "Employee has no active pay structure"}), 400
+    hours_raw = data.get('hours')
+    try:
+        hours_val = float(hours_raw) if hours_raw is not None else (9.0 if status == 'present' else 0.0)
+    except (ValueError, TypeError):
+        hours_val = 0.0
+    hours_val = max(0.0, min(60.0, hours_val))
     conn.execute('''
-        INSERT INTO attendance_daily (empid, work_date, status, notes)
-        VALUES (?, ?, ?, ?)
+        INSERT INTO attendance_daily (empid, work_date, status, hours, notes)
+        VALUES (?, ?, ?, ?, ?)
         ON CONFLICT(empid, work_date) DO UPDATE SET
-            status = excluded.status, notes = excluded.notes, updated_at = CURRENT_TIMESTAMP
-    ''', (empid, work_date, status, data.get('notes')))
+            status = excluded.status, hours = excluded.hours, notes = excluded.notes, updated_at = CURRENT_TIMESTAMP
+    ''', (empid, work_date, status, hours_val, data.get('notes')))
     conn.commit()
     conn.close()
     return jsonify({"status": "success", "message": "Attendance saved"})
@@ -2169,6 +2176,290 @@ def submit_attendance_period():
 
     msg = "Attendance submitted and auto-approved." if submission_status == 'approved' else "Attendance submitted for Senior Manager approval."
     return jsonify({"status": "success", "message": msg, "submission_status": submission_status, "total_hours": total_hours})
+
+
+def _month_weeks(year: int, month: int):
+    m_start = date(year, month, 1)
+    last_day = calendar.monthrange(year, month)[1]
+    m_end = date(year, month, last_day)
+
+    # Monday of the first week that includes or precedes the 1st of the month
+    curr_mon = m_start - timedelta(days=m_start.weekday())
+    weeks = []
+    w_idx = 1
+    while curr_mon <= m_end:
+        days = [curr_mon + timedelta(days=i) for i in range(7)]
+        weeks.append({
+            'week_num': w_idx,
+            'start': days[0].isoformat(),
+            'end': days[6].isoformat(),
+            'label': f"Week {w_idx}: {days[0].strftime('%d %b')} - {days[6].strftime('%d %b')}",
+            'days': [d.isoformat() for d in days]
+        })
+        curr_mon += timedelta(days=7)
+        w_idx += 1
+    return weeks
+
+
+@app.route('/payroll/attendance/week-grid', methods=['GET', 'POST'])
+def payroll_attendance_week_grid():
+    conn = get_db_connection()
+    if request.method == 'GET':
+        today = date.today()
+        start_date_str = request.args.get('start_date')
+        date_param = request.args.get('date')
+
+        year = request.args.get('year')
+        month = request.args.get('month')
+        week_num = request.args.get('week_num')
+
+        try:
+            if start_date_str:
+                ref_date = parse_iso_date(start_date_str, 'start_date')
+                ref_date = ref_date - timedelta(days=ref_date.weekday())
+                target_year = ref_date.year
+                target_month = ref_date.month
+            elif date_param:
+                ref_date = parse_iso_date(date_param, 'date')
+                target_year = int(year) if year else ref_date.year
+                target_month = int(month) if month else ref_date.month
+            else:
+                target_year = int(year) if year else today.year
+                target_month = int(month) if month else today.month
+                ref_date = date(target_year, target_month, 1) if (year or month) else today
+        except (ValueError, PayrollError) as exc:
+            conn.close()
+            return jsonify({"status": "error", "message": str(exc)}), 400
+
+        weeks = _month_weeks(target_year, target_month)
+        if not weeks:
+            conn.close()
+            return jsonify({"status": "error", "message": "No weeks found for given month"}), 400
+
+        selected_week = None
+        if week_num:
+            try:
+                wn = int(week_num)
+                if 1 <= wn <= len(weeks):
+                    selected_week = weeks[wn - 1]
+            except ValueError:
+                pass
+
+        if not selected_week and start_date_str:
+            for w in weeks:
+                if w['start'] == start_date_str or (w['start'] <= start_date_str <= w['end']):
+                    selected_week = w
+                    break
+
+        if not selected_week:
+            ref_iso = ref_date.isoformat()
+            for w in weeks:
+                if w['start'] <= ref_iso <= w['end']:
+                    selected_week = w
+                    break
+            if not selected_week:
+                selected_week = weeks[0]
+
+        week_start = date.fromisoformat(selected_week['start'])
+        week_end = date.fromisoformat(selected_week['end'])
+
+        calendar_days = calendar_day_details(conn, week_start, week_end)
+        enriched_days = []
+        for d in calendar_days:
+            dt = date.fromisoformat(d['work_date'])
+            is_hol = bool(d['is_holiday']) or not bool(d['is_working_day'])
+            hol_name = d.get('holiday_name') or d.get('description') or ('Holiday' if is_hol else '')
+            enriched_days.append({
+                'work_date': d['work_date'],
+                'weekday': d['weekday'],
+                'day_short': d['weekday'][:3],
+                'date_display': dt.strftime('%d %b'),
+                'is_working_day': bool(d['is_working_day']),
+                'is_holiday': is_hol,
+                'holiday_name': hol_name,
+                'description': d.get('description') or ''
+            })
+
+        employees_rows = conn.execute("""
+            SELECT empid, first_name, last_name, grade, employment_type
+            FROM pd_employees
+            WHERE is_active = 1
+            ORDER BY empid ASC
+        """).fetchall()
+
+        att_rows = conn.execute("""
+            SELECT empid, work_date, status, hours
+            FROM attendance_daily
+            WHERE work_date BETWEEN ? AND ?
+        """, (week_start.isoformat(), week_end.isoformat())).fetchall()
+
+        recorded_map = {}
+        for r in att_rows:
+            e_id = str(r['empid'])
+            if e_id not in recorded_map:
+                recorded_map[e_id] = {}
+            recorded_map[e_id][r['work_date']] = dict(r)
+
+        work_week = get_pay_term_setting(conn, 'work_week', 'mon_sat')
+        daily_hours = float(get_pay_term_setting(conn, 'daily_working_hours', '9'))
+
+        employees_list = []
+        for emp in employees_rows:
+            e_id = str(emp['empid'])
+            e_name = f"{emp['first_name'] or ''} {emp['last_name'] or ''}".strip() or f"Employee {e_id}"
+            e_records = recorded_map.get(e_id, {})
+            days_attendance = {}
+            total_hours = 0.0
+
+            for d in enriched_days:
+                w_date = d['work_date']
+                rec = e_records.get(w_date)
+                if d['is_holiday']:
+                    status = 'holiday'
+                    hours = 0.0
+                elif rec:
+                    status = rec.get('status', 'absent')
+                    h = rec.get('hours')
+                    hours = float(h) if h is not None else (daily_hours if status == 'present' else 0.0)
+                else:
+                    status = 'absent'
+                    hours = 0.0
+
+                hours = max(0.0, min(60.0, hours))
+                days_attendance[w_date] = {
+                    'hours': hours,
+                    'status': status,
+                    'is_holiday': d['is_holiday']
+                }
+                if not d['is_holiday']:
+                    total_hours += hours
+
+            employees_list.append({
+                'empid': emp['empid'],
+                'name': e_name,
+                'grade': emp['grade'],
+                'employment_type': emp['employment_type'],
+                'attendance': days_attendance,
+                'total_week_hours': total_hours
+            })
+
+        prev_week_start = week_start - timedelta(days=7)
+        next_week_start = week_start + timedelta(days=7)
+        month_name = date(target_year, target_month, 1).strftime('%B %Y')
+
+        conn.close()
+        return jsonify({
+            "status": "success",
+            "year": target_year,
+            "month": target_month,
+            "month_name": month_name,
+            "week_num": selected_week['week_num'],
+            "total_weeks": len(weeks),
+            "week_label": selected_week['label'],
+            "week_start": week_start.isoformat(),
+            "week_end": week_end.isoformat(),
+            "prev_week_start": prev_week_start.isoformat(),
+            "next_week_start": next_week_start.isoformat(),
+            "weeks": weeks,
+            "days": enriched_days,
+            "employees": employees_list,
+            "work_week": work_week,
+            "daily_working_hours": daily_hours
+        })
+
+    # POST: Save attendance for the week
+    data = request.get_json(silent=True) or {}
+    week_start_str = data.get('week_start')
+    week_end_str = data.get('week_end')
+    records = data.get('records', [])
+    submitted_by = data.get('submitted_by', 'manager')
+
+    if not week_start_str or not week_end_str:
+        conn.close()
+        return jsonify({"status": "error", "message": "week_start and week_end are required"}), 400
+
+    try:
+        w_start = parse_iso_date(week_start_str, 'week_start')
+        w_end = parse_iso_date(week_end_str, 'week_end')
+    except PayrollError as exc:
+        conn.close()
+        return jsonify({"status": "error", "message": str(exc)}), 400
+
+    calendar_days = calendar_day_details(conn, w_start, w_end)
+    holiday_dates = {
+        d['work_date'] for d in calendar_days if d['is_holiday'] or not d['is_working_day']
+    }
+
+    try:
+        with conn:
+            for rec in records:
+                empid_raw = rec.get('empid')
+                if not empid_raw:
+                    continue
+                emp = resolve_employee(conn, empid_raw)
+                if not emp:
+                    continue
+                actual_empid = emp['empid']
+                grade = (emp['grade'] or 'B').upper()
+
+                days_data = rec.get('days', [])
+                total_hours = 0.0
+
+                for day_item in days_data:
+                    w_date = day_item.get('work_date')
+                    if not w_date:
+                        continue
+
+                    if w_date in holiday_dates:
+                        # Day is holiday: user should NOT have the option to submit attendance, and status should be holiday!
+                        conn.execute("""
+                            INSERT INTO attendance_daily (empid, work_date, status, hours, approval_status, updated_at)
+                            VALUES (?, ?, 'holiday', 0, 'approved', CURRENT_TIMESTAMP)
+                            ON CONFLICT(empid, work_date) DO UPDATE SET
+                                status = 'holiday',
+                                hours = 0,
+                                approval_status = 'approved',
+                                updated_at = CURRENT_TIMESTAMP
+                        """, (actual_empid, w_date))
+                    else:
+                        # Working day
+                        try:
+                            hrs = float(day_item.get('hours', 0))
+                        except (ValueError, TypeError):
+                            hrs = 0.0
+                        hrs = max(0.0, min(60.0, hrs))
+                        st = 'present' if hrs > 0 else 'absent'
+                        total_hours += hrs
+
+                        conn.execute("""
+                            INSERT INTO attendance_daily (empid, work_date, status, hours, approval_status, updated_at)
+                            VALUES (?, ?, ?, ?, 'approved', CURRENT_TIMESTAMP)
+                            ON CONFLICT(empid, work_date) DO UPDATE SET
+                                status = excluded.status,
+                                hours = excluded.hours,
+                                approval_status = excluded.approval_status,
+                                updated_at = CURRENT_TIMESTAMP
+                        """, (actual_empid, w_date, st, hrs))
+
+                submission_status = 'approved' if (submitted_by == 'manager' or grade == 'A') else 'submitted'
+                conn.execute("""
+                    INSERT INTO attendance_submissions (empid, period_start, period_end, frequency, total_hours, status, submitted_by, updated_at)
+                    VALUES (?, ?, ?, 'weekly', ?, ?, ?, CURRENT_TIMESTAMP)
+                    ON CONFLICT(empid, period_start, period_end) DO UPDATE SET
+                        total_hours = excluded.total_hours,
+                        status = excluded.status,
+                        submitted_by = excluded.submitted_by,
+                        updated_at = CURRENT_TIMESTAMP
+                """, (actual_empid, week_start_str, week_end_str, total_hours, submission_status, submitted_by))
+
+        return jsonify({
+            "status": "success",
+            "message": "Attendance saved successfully"
+        })
+    except Exception as exc:
+        return jsonify({"status": "error", "message": str(exc)}), 500
+    finally:
+        conn.close()
 
 
 @app.route('/payroll/attendance/submissions', methods=['GET'])

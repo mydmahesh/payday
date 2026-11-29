@@ -68,6 +68,12 @@
           <button type="button" id="createPayments" class="btn-success" disabled>Create Payments</button>
           <button type="button" id="recordPayments" disabled>Record Payments</button>
           <button type="button" id="overduesButton" class="btn-success">Overdues</button>
+          <div class="payroll-actions" style="margin-top: 8px;">
+            <button type="button" id="downloadPayslipsPdf" class="btn-success" disabled>Download All Payslips (PDF)</button>
+            <button type="button" id="downloadBankAdviceCsv" class="btn-success" disabled>Bank Advice (CSV)</button>
+            <button type="button" id="downloadBankAdviceExcel" class="btn-success" disabled>Bank Advice (Excel)</button>
+            <button type="button" id="downloadTdsReport" class="btn-success" disabled>TDS Report</button>
+          </div>
         </div>
       </div>
       <div id="message" class="status-line" role="status" aria-live="polite"></div>
@@ -100,6 +106,7 @@
             <th class="amount">Monthly basis</th><th>Scheduled days</th><th>Present days</th>
             <th>LOP Days</th><th class="amount">LOP Deduction</th>
             <th class="amount">Pay amount</th><th>Review / payment status</th>
+            <th>Payslip</th>
           </tr></thead>
           <tbody id="payrollLines"><tr><td class="empty" colspan="10">Choose a cutoff date and generate a run.</td></tr></tbody>
         </table>
@@ -168,7 +175,7 @@
       if (!run.lines.length) {
         const row = document.createElement('tr');
         appendCell(row, 'No active employees are eligible for this cutoff.', 'empty');
-        row.firstChild.colSpan = 10;
+        row.firstChild.colSpan = 11;
         payrollLines.appendChild(row);
         return;
       }
@@ -242,7 +249,33 @@
             statusCell.textContent = 'No payment due';
           }
         }
+
+        // Phase 1: Per-employee payslip buttons
+        const payslipCell = document.createElement('td');
+        if (['approved', 'created', 'partially_paid', 'paid'].includes(run.status) && !line.exception_message) {
+          const viewHtml = document.createElement('button');
+          viewHtml.type = 'button';
+          viewHtml.className = 'btn-success';
+          viewHtml.textContent = 'Payslip (HTML)';
+          viewHtml.addEventListener('click', () => {
+            window.open(`/payroll/runs/${run.run_id}/payslip/${line.empid}`, '_blank');
+          });
+          const viewPdf = document.createElement('button');
+          viewPdf.type = 'button';
+          viewPdf.className = 'btn-success';
+          viewPdf.style.marginLeft = '4px';
+          viewPdf.textContent = 'Payslip (PDF)';
+          viewPdf.addEventListener('click', () => {
+            window.open(`/payroll/runs/${run.run_id}/payslip/${line.empid}/pdf`, '_blank');
+          });
+          payslipCell.append(viewHtml, document.createTextNode(' '), viewPdf);
+        } else if (line.exception_message) {
+          payslipCell.textContent = '—';
+        } else {
+          payslipCell.textContent = 'Run not approved';
+        }
         row.appendChild(statusCell);
+        row.appendChild(payslipCell);
         payrollLines.appendChild(row);
       }
     }
@@ -349,7 +382,85 @@
       } catch (error) { setMessage(error.message, true); }
     });
 
-    const today = new Date();
+    // Phase 1: New export features
+    function downloadBlob(url, filename) {
+      return fetch(url, { credentials: 'same-origin' })
+        .then(res => {
+          if (!res.ok) throw new Error(`Download failed (${res.status})`);
+          return res.blob();
+        })
+        .then(blob => {
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = filename;
+          document.body.appendChild(a);
+          a.click();
+          document.body.removeChild(a);
+          URL.revokeObjectURL(a.href);
+        });
+    }
+
+    document.getElementById('downloadPayslipsPdf').addEventListener('click', async () => {
+      if (!currentRun) return;
+      try {
+        await downloadBlob(`/payroll/runs/${currentRun.run_id}/payslips/pdf`, `payslips_run_${currentRun.run_id}.pdf`);
+        setMessage('Combined payslips PDF downloaded.');
+      } catch (error) { setMessage(error.message, true); }
+    });
+
+    document.getElementById('downloadBankAdviceCsv').addEventListener('click', async () => {
+      if (!currentRun) return;
+      try {
+        await downloadBlob(`/payroll/runs/${currentRun.run_id}/bank-advice/csv`, `bank_advice_run_${currentRun.run_id}.csv`);
+        setMessage('Bank advice CSV downloaded.');
+      } catch (error) { setMessage(error.message, true); }
+    });
+
+    document.getElementById('downloadBankAdviceExcel').addEventListener('click', async () => {
+      if (!currentRun) return;
+      try {
+        await downloadBlob(`/payroll/runs/${currentRun.run_id}/bank-advice/excel`, `bank_advice_run_${currentRun.run_id}.xlsx`);
+        setMessage('Bank advice Excel downloaded.');
+      } catch (error) { setMessage(error.message, true); }
+    });
+
+    document.getElementById('downloadTdsReport').addEventListener('click', async () => {
+      if (!currentRun) return;
+      try {
+        await downloadBlob(`/payroll/runs/${currentRun.run_id}/tds-report`, `tds_report_run_${currentRun.run_id}.json`);
+        setMessage('TDS report downloaded.');
+      } catch (error) { setMessage(error.message, true); }
+    });
+
+    // Enable/disable Phase 1 buttons based on run status
+    function updatePhase1Buttons(run) {
+      const canExport = ['approved', 'created', 'partially_paid', 'paid'].includes(run?.status);
+      document.getElementById('downloadPayslipsPdf').disabled = !canExport;
+      document.getElementById('downloadBankAdviceCsv').disabled = !canExport;
+      document.getElementById('downloadBankAdviceExcel').disabled = !canExport;
+      document.getElementById('downloadTdsReport').disabled = !canExport;
+    }
+
+    // Call updatePhase1Buttons in renderRun
+    function renderRun(run) {
+      currentRun = run;
+      document.getElementById('totalAmount').textContent = money(run.total_amount);
+      document.getElementById('employeeCount').textContent = run.employee_count;
+      document.getElementById('exceptionCount').textContent = run.exception_count;
+      document.getElementById('runStatus').textContent = run.status.replaceAll('_', ' ').toUpperCase();
+
+      const canSubmit = ['draft', 'generated'].includes(run.status) && run.exception_count === 0;
+      const canApprove = ['draft', 'generated', 'submitted'].includes(run.status) && run.exception_count === 0;
+      const canDeny = ['draft', 'generated', 'submitted'].includes(run.status);
+      const canCreate = run.status === 'approved';
+      const canRecord = ['approved', 'created', 'partially_paid'].includes(run.status);
+
+      document.getElementById('submitRun').disabled = !canSubmit;
+      document.getElementById('approveRun').disabled = !canApprove;
+      document.getElementById('denyRun').disabled = !canDeny;
+      document.getElementById('createPayments').disabled = !canCreate;
+      document.getElementById('recordPayments').disabled = !canRecord;
+      updatePhase1Buttons(run);
     const localDate = new Date(today.getTime() - today.getTimezoneOffset() * 60000).toISOString().slice(0, 10);
     document.getElementById('cutoffDate').value = localDate;
   </script>

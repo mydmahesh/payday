@@ -1,9 +1,5 @@
 {
 	"servers": {
-		"my-mcp-server-payday": {
-			"url": "https://api.githubcopilot.com/mcp/",
-			"type": "http"
-		}
 	},
 	"inputs": []
 }

@@ -625,7 +625,9 @@ a.page-return:hover,
 .btn-employee,
 .btn-bank,
 .btn-salary,
-.btn-reports {
+.btn-reports,
+.btn-compensation,
+.btn-tax {
   background-color: var(--primary-blue) !important;
 }
 
@@ -637,7 +639,9 @@ a.page-return:hover,
 .btn-employee:hover,
 .btn-bank:hover,
 .btn-salary:hover,
-.btn-reports:hover {
+.btn-reports:hover,
+.btn-compensation:hover,
+.btn-tax:hover {
   background-color: var(--primary-blue-hover) !important;
 }
 

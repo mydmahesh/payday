@@ -454,6 +454,87 @@ class PaydayRedesignTests(unittest.TestCase):
         self.assertEqual(full_name, 'Mahesh Dasari')
         self.assertEqual(emp['email'], 'mahesh.dasari@payday.com')
 
+    def test_simplified_attendance_week_grid(self):
+        client = app.test_client()
+        with client.session_transaction() as sess:
+            sess['user_id'] = 1
+            sess['user_name'] = 'Admin'
+
+        # 1. Fetch grid for November 2026 Week 2 (Monday Nov 2 to Sunday Nov 8)
+        res = client.get('/payroll/attendance/week-grid?year=2026&month=11&week_num=2')
+        self.assertEqual(res.status_code, 200)
+        data = res.get_json()
+        self.assertEqual(data['status'], 'success')
+        self.assertEqual(data['year'], 2026)
+        self.assertEqual(data['month'], 11)
+        self.assertEqual(data['week_num'], 2)
+        self.assertTrue(len(data['weeks']) >= 4) # Weeks of the month
+
+        # Verify Row 1 days: Monday through Sunday (7 days)
+        days = data['days']
+        self.assertEqual(len(days), 7)
+        self.assertEqual(days[0]['day_short'], 'Mon')
+        self.assertEqual(days[6]['day_short'], 'Sun')
+
+        # Check weekend / holiday greyed out status (Sunday is holiday)
+        self.assertTrue(days[0]['is_working_day'])
+        self.assertFalse(days[0]['is_holiday'])
+        self.assertFalse(days[6]['is_working_day'])
+        self.assertTrue(days[6]['is_holiday'])
+        self.assertEqual(days[6]['holiday_name'], 'Sunday')
+
+        # Verify Row 2 to n: employees list
+        employees = data['employees']
+        self.assertTrue(len(employees) > 0)
+        emp_test = employees[0]
+        self.assertIn('empid', emp_test)
+        self.assertIn('attendance', emp_test)
+
+        # 2. Submit attendance hours (0 to 60 hrs) under each week date
+        # Note: Sunday (2026-11-08) is a holiday. User attempts to submit hours for it.
+        post_res = client.post('/payroll/attendance/week-grid', json={
+            'week_start': '2026-11-02',
+            'week_end': '2026-11-08',
+            'submitted_by': 'manager',
+            'records': [
+                {
+                    'empid': emp_test['empid'],
+                    'days': [
+                        {'work_date': '2026-11-02', 'hours': 8},
+                        {'work_date': '2026-11-03', 'hours': 9},
+                        {'work_date': '2026-11-04', 'hours': 0},
+                        {'work_date': '2026-11-05', 'hours': 60}, # Max 60 hrs
+                        {'work_date': '2026-11-06', 'hours': 10},
+                        {'work_date': '2026-11-07', 'hours': 5},
+                        {'work_date': '2026-11-08', 'hours': 8} # Holiday: should NOT submit attendance, status should be holiday!
+                    ]
+                }
+            ]
+        })
+        self.assertEqual(post_res.status_code, 200)
+
+        # 3. Verify saved attendance:
+        # Holiday must have status 'holiday' and 0 hours
+        # Working days have entered hours and status 'present' (or 'absent' if 0)
+        verify_res = client.get('/payroll/attendance/week-grid?year=2026&month=11&week_num=2')
+        v_data = verify_res.get_json()
+        saved_emp = next(e for e in v_data['employees'] if e['empid'] == emp_test['empid'])
+
+        att = saved_emp['attendance']
+        self.assertEqual(att['2026-11-02']['hours'], 8.0)
+        self.assertEqual(att['2026-11-02']['status'], 'present')
+        self.assertEqual(att['2026-11-03']['hours'], 9.0)
+        self.assertEqual(att['2026-11-03']['status'], 'present')
+        self.assertEqual(att['2026-11-04']['hours'], 0.0)
+        self.assertEqual(att['2026-11-04']['status'], 'absent')
+        self.assertEqual(att['2026-11-05']['hours'], 60.0)
+        self.assertEqual(att['2026-11-05']['status'], 'present')
+
+        # Holiday: user should not have option to submit attendance and status should be holiday
+        self.assertEqual(att['2026-11-08']['hours'], 0.0)
+        self.assertEqual(att['2026-11-08']['status'], 'holiday')
+        self.assertTrue(att['2026-11-08']['is_holiday'])
+
 
 if __name__ == '__main__':
     unittest.main()
